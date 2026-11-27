@@ -5,6 +5,7 @@ import os
 import sys
 import datetime
 import re
+import json
 import logging
 import pickle
 import urllib.request
@@ -316,7 +317,7 @@ def tugua_analyze(tag_src, soup_tmpl, stop_func=None, search_sibling = True):
 		assert isinstance(tag, Tag) and tag.name == "iframe", "Tag Error!\n  Expect 'iframe' but actual is '{}'.".format(tag)
 		(width, height) = get_obj_size(tag)
 		src = tag.get("data-src") or tag.get("data-original") or tag.get("src")
-		if re.match(config["SOURCECONF"]["IframeSrcRegex"], src):
+		if src and re.match(config["SOURCECONF"]["IframeSrcRegex"], src):
 			result = soup_tmpl.new_tag("embed")
 			result["type"] = "application/x-shockwave-flash"
 			result["src"] = src
@@ -624,17 +625,17 @@ def tugua_download(url, directory="", date=None, orig_url=None):
 	assert title_match, "No title found!\n  Title tag is '{}'.".format(title)
 	assert date_str == title_match.group(1), "Date mismatch!\n  Input is '{}', actual is '{}'.".format(date_str, title_match.group(1))
 	title = title_match.group(0).strip()
-	start_tag_src = src.find(text=head_regex)
+	start_tag_src = src.find(string=head_regex)
 	if start_tag_src:
 		while not start_tag_src.name or start_tag_src.name == "a":
 			start_tag_src = start_tag_src.parent
-	end_tag_src = src.find(text=tail_regex)
+	end_tag_src = src.find(string=tail_regex)
 	if end_tag_src:
 		while not end_tag_src.name or end_tag_src.name == "a":
 			end_tag_src = end_tag_src.parent
 		tmp_tag = end_tag_src.next_sibling
 		while tmp_tag:
-			if not isinstance(tmp_tag, NavigableString) and tail_regex.match(tmp_tag.get_text()):
+			if not isinstance(tmp_tag, NavigableString) and tail_regex.search(tmp_tag.get_text().strip()):
 				end_tag_src = tmp_tag
 			tmp_tag = tmp_tag.next_sibling
 	assert start_tag_src and end_tag_src, "No content found!\n  Start is '{}', end is '{}'.".format(start_tag_src, end_tag_src)
@@ -703,6 +704,8 @@ def tugua_download(url, directory="", date=None, orig_url=None):
 		curr_id = subtitle_match.group(1)
 		if len(curr_id) > 0:
 			curr_id = int(curr_id)
+		elif not curr_id:
+			curr_id = number_count
 		else:
 			curr_id = 0
 		if curr_id != number_count and curr_id + number_delta != number_count:
@@ -753,7 +756,7 @@ def tugua_download(url, directory="", date=None, orig_url=None):
 		ch = child.contents[0]
 		if isinstance(ch, Tag) and (ch.name == "img" or ch.name == "embed"):
 			temp.clear()
-		elif epi_regex.match(child.get_text()):
+		elif epi_regex.search(child.get_text().strip()):
 			epi = child
 			break
 		else:
@@ -839,16 +842,34 @@ def catalogue_analyze(url, directory="", choice=None):
 		input("Continue? ")
 	with open(catalog_path, "rb") as catalog_file:
 		data = catalog_file.read()
-		catalog = parse_html(data)
 	# find tugua and start downloading
-	pre_url = re.search(r"^(\S+/)[^/]*$", url).group(1)
 	title_regex = re.compile(r"^【喷嚏图卦(\d{8})】\S.*$")
+	items = []
+	try:
+		catalog_json = json.loads(data.decode("utf-8"))
+	except (UnicodeDecodeError, ValueError):
+		catalog_json = None
+	if isinstance(catalog_json, dict) and isinstance(catalog_json.get("hits"), list):
+		base_url = config["TUGUA"]["TuguaURLPrefix"]
+		for hit in catalog_json["hits"]:
+			if not isinstance(hit, dict):
+				continue
+			href = (hit.get("source_url") or "").strip()
+			title = (hit.get("topic") or "").strip()
+			if href:
+				items.append((title, urllib.parse.urljoin(base_url, href)))
+	else:
+		catalog = parse_html(data)
+		pre_url = re.search(r"^(\S+/)[^/]*$", url).group(1)
+		for item in catalog.find_all("a", href=True, string=title_regex):
+			href = item["href"].strip()
+			if href:
+				items.append((item.string.strip(), urllib.parse.urljoin(pre_url, href)))
 	min_date = config["TUGUA"]["MinDate"]
 	count = 0
-	for item in catalog.find_all("a", href=True, text=title_regex):
-		href = item["href"]
-		title_match = title_regex.match(item.string)
-		if not href or not title_match:
+	for (tugua_title, tugua_url) in items:
+		title_match = title_regex.match(tugua_title)
+		if not title_match:
 			continue
 		tugua_title = title_match.group(0).strip()
 		tugua_date = title_match.group(1)
@@ -861,7 +882,6 @@ def catalogue_analyze(url, directory="", choice=None):
 		tugua_index = os.path.join(tugua_dir, config["TUGUA"]["DestFile"])
 		if os.path.isdir(tugua_dir) and os.path.isfile(tugua_index):
 			continue
-		tugua_url = pre_url+href
 		logger.info("Start Downloading tugua: {} ({}).".format(tugua_title, tugua_url))
 		tugua_download(tugua_url, directory=directory, date=tugua_date)
 		count += 1
